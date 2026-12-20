@@ -311,6 +311,7 @@ struct _FpiDeviceValidity
   guint16  enroll_storage_dbid;
   guint    scan_incomplete_count;
   gboolean enroll_frame_rejected;   /* sensor rejected (0x0526) or flagged the last frame -- retry stage */
+  gboolean enroll_write_held;       /* 138a:0097: db_write_enable held across frames, see enroll_holds_write_enable() */
   guint    enroll_reject_retries;   /* cumulative frame retries -- bounds broken-firmware loops */
   gint     enroll_reported;         /* highest completed_stages reported this action */
 

@@ -499,6 +499,21 @@ enroll_wait_scan_complete (FpiSsm            *ssm,
                            interrupt_cb, ssm);
 }
 
+/* 138a:0097 (ThinkPad T470, VSI 55E, ROM 6.7 build 164): call_cleanups (0x1a)
+ * after a db_write_enable (0x06) leaves the sensor unable to capture -- the
+ * next capture command (0x02) makes it drop off the bus within a few ms.
+ * A second db_write_enable without a cleanup in between drops it as well.
+ * Capturing while a write_enable is still held works. So on this sensor,
+ * write_enable once on the first frame, append every frame without cleanups,
+ * and run call_cleanups only after the final (TID) frame, before the storage
+ * writes. The storage writes' own write_enable/cleanup pairs are fine, since
+ * no capture follows them in the same enroll; verify after them works. */
+static gboolean
+enroll_holds_write_enable (FpiDeviceValidity *self)
+{
+  return self->dev_type == VALIDITY_DEV_97;
+}
+
 static void
 enroll_capture_stop_recv (FpiSsm            *ssm,
                           FpiDeviceValidity *self)
@@ -1007,6 +1022,7 @@ enroll_run_state (FpiSsm   *ssm,
       break;
 
     case ENROLL_START:
+      self->enroll_write_held = FALSE;
       {
         gsize cmd_len;
         guint8 *cmd = validity_db_build_cmd_create_enrollment (TRUE, &cmd_len);
@@ -1136,6 +1152,15 @@ enroll_run_state (FpiSsm   *ssm,
       break;
 
     case ENROLL_DB_WRITE_ENABLE:
+      if (enroll_holds_write_enable (self))
+        {
+          if (self->enroll_write_held)
+            {
+              fpi_ssm_jump_to_state (ssm, ENROLL_APPEND_IMAGE);
+              break;
+            }
+          self->enroll_write_held = TRUE;
+        }
       {
         gsize blob_len;
         const guint8 *blob = validity_db_get_write_enable_blob (self, &blob_len);
@@ -1165,6 +1190,13 @@ enroll_run_state (FpiSsm   *ssm,
       break;
 
     case ENROLL_CLEANUPS:
+      if (enroll_holds_write_enable (self))
+        {
+          /* Same branching as ENROLL_CLEANUPS_RECV, without the cleanup. */
+          fpi_ssm_jump_to_state (ssm, self->enroll_frame_rejected ?
+                                 ENROLL_UPDATE_END : ENROLL_WAIT_UPDATE_INT);
+          break;
+        }
       {
         gsize cmd_len;
         guint8 *cmd = validity_db_build_cmd_call_cleanups (&cmd_len);
@@ -1192,6 +1224,12 @@ enroll_run_state (FpiSsm   *ssm,
       break;
 
     case ENROLL_DB_WRITE_ENABLE_READ:
+      if (enroll_holds_write_enable (self))
+        {
+          /* Still held from ENROLL_DB_WRITE_ENABLE. */
+          fpi_ssm_jump_to_state (ssm, ENROLL_APPEND_IMAGE_READ);
+          break;
+        }
       {
         gsize blob_len;
         const guint8 *blob = validity_db_get_write_enable_blob (self, &blob_len);
@@ -1221,6 +1259,18 @@ enroll_run_state (FpiSsm   *ssm,
       break;
 
     case ENROLL_CLEANUPS_READ:
+      if (enroll_holds_write_enable (self))
+        {
+          if (!(self->bulk_data && self->bulk_data_len > 0))
+            {
+              /* More frames to come: keep the write_enable held. */
+              fpi_ssm_jump_to_state (ssm, ENROLL_UPDATE_END);
+              break;
+            }
+          /* Final frame: release it now, before the storage writes. */
+          fp_dbg ("Final frame -- releasing the held write_enable");
+          self->enroll_write_held = FALSE;
+        }
       {
         gsize cmd_len;
         guint8 *cmd = validity_db_build_cmd_call_cleanups (&cmd_len);
